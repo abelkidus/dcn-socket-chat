@@ -1,0 +1,18 @@
+# Compiled Java output
+out/
+bin/
+*.class
+*.jar
+
+# IDE configs
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+
+# OS and environment files
+.DS_Store
+Thumbs.db
+.env

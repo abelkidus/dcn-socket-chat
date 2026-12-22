@@ -148,7 +148,7 @@ public class TCPServer extends JFrame {
 
     private synchronized void removeClient(ClientHandler handler) {
         boolean removed = clients.remove(handler);
-        if (removed) {
+        if (removed && running) {
             refreshClientsView();
             appendLog(handler.getUsername() + " - " + handler.getIpAddress() + " disconnected. (Connected: " + clients.size() + ")");
             broadcast("[Server] " + handler.getUsername() + " left the chat.");

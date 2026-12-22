@@ -159,9 +159,16 @@ public class TCPClient extends JFrame {
             return;
         }
 
+        if (port < 1 || port > 65535) {
+            JOptionPane.showMessageDialog(this, "Port must be between 1 and 65535.", "Invalid Port", JOptionPane.WARNING_MESSAGE);
+            portField.requestFocus();
+            return;
+        }
+
+        Socket newSocket = null;
         try {
             // Open a TCP connection to the server
-            Socket newSocket = new Socket(host, port);
+            newSocket = new Socket(host, port);
             BufferedReader newIn = new BufferedReader(new InputStreamReader(newSocket.getInputStream()));
             PrintWriter newOut = new PrintWriter(newSocket.getOutputStream(), true);
 
@@ -182,6 +189,13 @@ public class TCPClient extends JFrame {
             appendChat("[System] Connected to " + host + ":" + port + " as " + username + ".");
             startListenerThread(newSocket, newIn);
         } catch (IOException e) {
+            if (newSocket != null && !newSocket.isClosed()) {
+                try {
+                    newSocket.close();
+                } catch (IOException closeEx) {
+                    // Ignore close errors after failed connect
+                }
+            }
             JOptionPane.showMessageDialog(
                 this,
                 "Could not connect to server: " + e.getMessage(),

@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import javax.swing.JButton;
 import javax.swing.JFrame;
@@ -43,6 +44,7 @@ public class UDPClient extends JFrame {
     private String username = "";
 
     private boolean connected = false;
+    private int connectedCount = 0;
 
     public UDPClient() {
         super("UDP Chat Client");
@@ -113,9 +115,24 @@ public class UDPClient extends JFrame {
             }
         });
 
+        disconnectButton.addActionListener(new ActionListener() {
+            public void actionPerformed(ActionEvent e) {
+                disconnect();
+            }
+        });
+
+        ActionListener sendAction = new ActionListener() {
+            public void actionPerformed(ActionEvent e) {
+                sendMessage();
+            }
+        };
+
+        sendButton.addActionListener(sendAction);
+        messageField.addActionListener(sendAction);
+
         addWindowListener(new WindowAdapter() {
             public void windowClosing(WindowEvent e) {
-                closeSocketOnly();
+                disconnect(true);
             }
         });
     }
@@ -161,20 +178,22 @@ public class UDPClient extends JFrame {
             // without a "port already in use" conflict.
             newSocket = new DatagramSocket();
 
-            setConnectionState(newSocket, targetAddress, port, enteredUsername, true);
-            sendPacket("JOIN:" + enteredUsername);
+            setConnectionState(newSocket, targetAddress, port, enteredUsername, true, 0);
+            sendPacketTo(newSocket, targetAddress, port, "JOIN:" + enteredUsername);
 
             hostField.setEnabled(false);
             portField.setEnabled(false);
             usernameField.setEnabled(false);
             connectButton.setEnabled(false);
             disconnectButton.setEnabled(true);
-            statusLabel.setText("Connected - Listening on port " + newSocket.getLocalPort());
+            messageField.setEnabled(false);
+            sendButton.setEnabled(false);
+            statusLabel.setText("Connected - Waiting for another client...");
 
             appendChat("[System] Joined UDP server at " + host + ":" + port + " as " + enteredUsername + ".");
             startListenerThread(newSocket);
         } catch (IOException e) {
-            setConnectionState(null, null, 0, "", false);
+            setConnectionState(null, null, 0, "", false, 0);
             if (newSocket != null && !newSocket.isClosed()) {
                 newSocket.close();
             }
@@ -204,9 +223,21 @@ public class UDPClient extends JFrame {
                             StandardCharsets.UTF_8
                         ).trim();
 
-                        if (message.length() > 0) {
+                        if (message.length() == 0) {
+                            continue;
+                        }
+
+                        if (message.startsWith("COUNT:")) {
+                            handleCountUpdate(message, currentSocket);
+                        } else {
                             appendChat(message);
                         }
+                    } catch (SocketException e) {
+                        // Normal when disconnect() closes the socket to unblock receive().
+                        if (isCurrentConnection(currentSocket)) {
+                            appendChat("[System] Socket closed: " + e.getMessage());
+                        }
+                        break;
                     } catch (IOException e) {
                         if (isCurrentConnection(currentSocket)) {
                             appendChat("[System] Receive error: " + e.getMessage());
@@ -219,13 +250,120 @@ public class UDPClient extends JFrame {
         listenerThread.start();
     }
 
-    private synchronized void sendPacket(String text) throws IOException {
-        if (socket == null || socket.isClosed() || serverAddress == null) {
+    private void handleCountUpdate(String message, final DatagramSocket currentSocket) {
+        String countText = message.substring(6).trim();
+        final int count;
+        try {
+            count = Integer.parseInt(countText);
+        } catch (NumberFormatException e) {
+            return;
+        }
+
+        setConnectedCount(count);
+
+        SwingUtilities.invokeLater(new Runnable() {
+            public void run() {
+                if (!isCurrentConnection(currentSocket)) {
+                    return;
+                }
+                if (count >= 2) {
+                    messageField.setEnabled(true);
+                    sendButton.setEnabled(true);
+                    statusLabel.setText("Connected (" + count + " online) - Ready to chat");
+                } else {
+                    messageField.setEnabled(false);
+                    sendButton.setEnabled(false);
+                    statusLabel.setText("Connected (" + count + " online) - Waiting for another client...");
+                }
+            }
+        });
+    }
+
+    private void sendMessage() {
+        String text = messageField.getText().trim();
+        if (text.length() == 0) {
+            return;
+        }
+
+        DatagramSocket activeSocket;
+        InetAddress activeAddress;
+        int activePort;
+        String activeUsername;
+
+        synchronized (this) {
+            if (!connected || connectedCount < 2 || socket == null || socket.isClosed()) {
+                return;
+            }
+            activeSocket = socket;
+            activeAddress = serverAddress;
+            activePort = serverPort;
+            activeUsername = username;
+        }
+
+        try {
+            sendPacketTo(activeSocket, activeAddress, activePort, "MSG:" + activeUsername + ":" + text);
+            messageField.setText("");
+            messageField.requestFocus();
+        } catch (IOException e) {
+            appendChat("[System] Could not send message: " + e.getMessage());
+        }
+    }
+
+    private void disconnect() {
+        disconnect(false);
+    }
+
+    private void disconnect(boolean windowClosing) {
+        DatagramSocket oldSocket;
+        InetAddress oldAddress;
+        int oldPort;
+        String oldUsername;
+
+        synchronized (this) {
+            // Guard against double-disconnect or closing while already disconnected.
+            if (!connected) {
+                return;
+            }
+            connected = false;
+            connectedCount = 0;
+            oldSocket = socket;
+            oldAddress = serverAddress;
+            oldPort = serverPort;
+            oldUsername = username;
+            socket = null;
+            serverAddress = null;
+            serverPort = 0;
+            username = "";
+        }
+
+        // FIRST send LEAVE while the socket is still open so the server removes this client.
+        if (oldSocket != null && !oldSocket.isClosed() && oldAddress != null) {
+            try {
+                sendPacketTo(oldSocket, oldAddress, oldPort, "LEAVE:" + oldUsername);
+            } catch (IOException e) {
+                // Ignore send errors while disconnecting
+            }
+        }
+
+        // THEN immediately close the socket so a blocked receive() throws SocketException
+        // and the listener thread exits right away without hanging.
+        if (oldSocket != null && !oldSocket.isClosed()) {
+            oldSocket.close();
+        }
+
+        if (!windowClosing) {
+            appendChat("[System] Disconnected from server.");
+            resetUIToDisconnected();
+        }
+    }
+
+    private void sendPacketTo(DatagramSocket targetSocket, InetAddress targetAddress, int targetPort, String text) throws IOException {
+        if (targetSocket == null || targetSocket.isClosed() || targetAddress == null) {
             return;
         }
         byte[] data = text.getBytes(StandardCharsets.UTF_8);
-        DatagramPacket packet = new DatagramPacket(data, data.length, serverAddress, serverPort);
-        socket.send(packet);
+        DatagramPacket packet = new DatagramPacket(data, data.length, targetAddress, targetPort);
+        targetSocket.send(packet);
     }
 
     private synchronized void setConnectionState(
@@ -233,25 +371,39 @@ public class UDPClient extends JFrame {
         InetAddress newAddress,
         int newPort,
         String newUsername,
-        boolean isConnected
+        boolean isConnected,
+        int count
     ) {
         socket = newSocket;
         serverAddress = newAddress;
         serverPort = newPort;
         username = newUsername;
         connected = isConnected;
+        connectedCount = count;
     }
 
     private synchronized boolean isCurrentConnection(DatagramSocket checkSocket) {
         return connected && socket == checkSocket;
     }
 
-    private synchronized void closeSocketOnly() {
-        connected = false;
-        if (socket != null && !socket.isClosed()) {
-            socket.close();
-        }
-        socket = null;
+    private synchronized void setConnectedCount(int count) {
+        connectedCount = count;
+    }
+
+    private void resetUIToDisconnected() {
+        SwingUtilities.invokeLater(new Runnable() {
+            public void run() {
+                hostField.setEnabled(true);
+                portField.setEnabled(true);
+                usernameField.setEnabled(true);
+                connectButton.setEnabled(true);
+                disconnectButton.setEnabled(false);
+                messageField.setEnabled(false);
+                sendButton.setEnabled(false);
+                messageField.setText("");
+                statusLabel.setText("Status: Disconnected");
+            }
+        });
     }
 
     private void appendChat(final String message) {

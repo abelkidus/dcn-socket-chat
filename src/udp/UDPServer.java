@@ -52,14 +52,14 @@ public class UDPServer extends JFrame {
         // Left (West) panel: lists registered clients and their IP addresses
         JPanel clientsPanel = new JPanel(new BorderLayout());
         JLabel clientsLabel = new JLabel("Connected Clients (IP)");
-        clientsArea = new JTextArea(18, 20);
+        clientsArea = new JTextArea(18, 22);
         clientsArea.setEditable(false);
         JScrollPane clientsScroll = new JScrollPane(clientsArea);
         clientsPanel.add(clientsLabel, BorderLayout.NORTH);
         clientsPanel.add(clientsScroll, BorderLayout.CENTER);
         add(clientsPanel, BorderLayout.WEST);
 
-        // Center panel: shows server log events (packets, errors, status)
+        // Center panel: shows server log events (joins, messages, leaves, errors)
         JPanel logPanel = new JPanel(new BorderLayout());
         JLabel logLabel = new JLabel("Server Log");
         logArea = new JTextArea(18, 40);
@@ -102,18 +102,21 @@ public class UDPServer extends JFrame {
                         // receive() blocks until a UDP datagram arrives on port 6000.
                         serverSocket.receive(packet);
 
-                        String message = new String(
-                            packet.getData(),
-                            0,
-                            packet.getLength(),
-                            StandardCharsets.UTF_8
-                        ).trim();
+                        try {
+                            String message = new String(
+                                packet.getData(),
+                                0,
+                                packet.getLength(),
+                                StandardCharsets.UTF_8
+                            ).trim();
 
-                        InetAddress senderAddress = packet.getAddress();
-                        int senderPort = packet.getPort();
-                        String senderIP = senderAddress.getHostAddress();
-
-                        appendLog("Received from " + senderIP + ":" + senderPort + ": " + message);
+                            InetAddress senderAddress = packet.getAddress();
+                            int senderPort = packet.getPort();
+                            handlePacket(message, senderAddress, senderPort);
+                        } catch (Exception packetError) {
+                            // One malformed packet must never stop the server loop.
+                            appendLog("Error handling packet: " + packetError.getMessage());
+                        }
                     }
                 } catch (IOException e) {
                     if (!started || running) {
@@ -128,6 +131,117 @@ public class UDPServer extends JFrame {
         serverThread.start();
     }
 
+    private void handlePacket(String message, InetAddress senderAddress, int senderPort) {
+        String senderIP = senderAddress.getHostAddress();
+
+        if (message.startsWith("JOIN:")) {
+            String username = message.substring(5).trim();
+            if (username.length() == 0) {
+                username = "Anonymous";
+            }
+            handleJoin(senderAddress, senderPort, username);
+        } else if (message.startsWith("LEAVE:")) {
+            handleLeave(senderAddress, senderPort);
+        } else if (message.startsWith("MSG:")) {
+            // Split with limit 3 so colons inside the chat text do not break parsing.
+            String[] parts = message.split(":", 3);
+            if (parts.length < 3) {
+                appendLog("Ignored malformed MSG from " + senderIP + " (" + senderPort + ")");
+                return;
+            }
+            String text = parts[2].trim();
+            if (text.length() == 0) {
+                return;
+            }
+            handleChatMessage(senderAddress, senderPort, text);
+        } else {
+            appendLog("Ignored unknown packet from " + senderIP + " (" + senderPort + "): " + message);
+        }
+    }
+
+    private synchronized ClientInfo findClient(InetAddress address, int port) {
+        for (int i = 0; i < clients.size(); i++) {
+            ClientInfo c = clients.get(i);
+            if (c.matches(address, port)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private synchronized void addOrUpdateClient(InetAddress address, int port, String username) {
+        ClientInfo existing = findClient(address, port);
+        if (existing != null) {
+            existing.setUsername(username);
+        } else {
+            clients.add(new ClientInfo(address, port, username));
+        }
+    }
+
+    private synchronized ClientInfo removeClient(InetAddress address, int port) {
+        for (int i = 0; i < clients.size(); i++) {
+            ClientInfo c = clients.get(i);
+            if (c.matches(address, port)) {
+                clients.remove(i);
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private synchronized void handleJoin(InetAddress address, int port, String username) {
+        addOrUpdateClient(address, port, username);
+        updateClientsDisplay();
+        String ip = address.getHostAddress();
+        appendLog(username + " - " + ip + " (" + port + ") joined the chat. (Connected: " + clients.size() + ")");
+        broadcast("[Server] " + username + " joined the chat.");
+        broadcast("COUNT:" + clients.size());
+    }
+
+    private synchronized void handleLeave(InetAddress address, int port) {
+        ClientInfo removed = removeClient(address, port);
+        if (removed == null) {
+            return;
+        }
+        String username = removed.getUsername();
+        String ip = removed.getAddress().getHostAddress();
+        updateClientsDisplay();
+        appendLog(username + " - " + ip + " (" + port + ") left the chat. (Connected: " + clients.size() + ")");
+        broadcast("[Server] " + username + " left the chat.");
+        broadcast("COUNT:" + clients.size());
+    }
+
+    private synchronized void handleChatMessage(InetAddress address, int port, String text) {
+        ClientInfo sender = findClient(address, port);
+        // Only broadcast if the sender is registered and at least 2 clients are connected.
+        if (sender == null || clients.size() < 2) {
+            return;
+        }
+        String formatted = sender.getUsername() + ": " + text;
+        appendLog(formatted);
+        broadcast(formatted);
+    }
+
+    private synchronized void sendPacket(String text, InetAddress address, int port) {
+        if (serverSocket == null || serverSocket.isClosed()) {
+            return;
+        }
+        try {
+            byte[] data = text.getBytes(StandardCharsets.UTF_8);
+            DatagramPacket packet = new DatagramPacket(data, data.length, address, port);
+            serverSocket.send(packet);
+        } catch (IOException e) {
+            appendLog("Failed to send packet to " + address.getHostAddress() + " (" + port + "): " + e.getMessage());
+        }
+    }
+
+    private synchronized void broadcast(String text) {
+        for (int i = 0; i < clients.size(); i++) {
+            ClientInfo c = clients.get(i);
+            sendPacket(text, c.getAddress(), c.getPort());
+        }
+    }
+
     private synchronized void stopServer() {
         running = false;
         if (serverSocket != null && !serverSocket.isClosed()) {
@@ -135,16 +249,16 @@ public class UDPServer extends JFrame {
         }
     }
 
-    private synchronized void refreshClientsView() {
+    private synchronized void updateClientsDisplay() {
         final StringBuilder listText = new StringBuilder();
         for (int i = 0; i < clients.size(); i++) {
             ClientInfo c = clients.get(i);
             listText.append(c.getUsername())
                 .append(" - ")
                 .append(c.getAddress().getHostAddress())
-                .append(":")
+                .append(" (")
                 .append(c.getPort())
-                .append("\n");
+                .append(")\n");
         }
         final int count = clients.size();
 
@@ -197,6 +311,10 @@ public class UDPServer extends JFrame {
 
         public String getUsername() {
             return username;
+        }
+
+        public void setUsername(String username) {
+            this.username = username;
         }
 
         public boolean matches(InetAddress otherAddress, int otherPort) {

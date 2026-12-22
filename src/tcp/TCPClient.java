@@ -229,9 +229,17 @@ public class TCPClient extends JFrame {
                     }
                 } finally {
                     if (droppedUnexpectedly && isCurrentConnection(currentSocket)) {
-                        appendChat("[System] Disconnected from server.");
                         closeCurrentConnection();
+                        appendChat("[System] Disconnected from server.");
                         resetUIToDisconnected();
+                    }
+                    // Safe to close currentIn here because readLine() has already exited on this thread.
+                    if (currentIn != null) {
+                        try {
+                            currentIn.close();
+                        } catch (IOException e) {
+                            // Ignore close errors
+                        }
                     }
                 }
             }
@@ -289,7 +297,7 @@ public class TCPClient extends JFrame {
         boolean wasConnected = closeCurrentConnection();
         if (!windowClosing) {
             if (wasConnected) {
-                appendChat("[System] You disconnected from the server.");
+                appendChat("[System] Disconnected from server.");
             }
             resetUIToDisconnected();
         }
@@ -315,31 +323,37 @@ public class TCPClient extends JFrame {
         connectedCount = count;
     }
 
-    private synchronized boolean closeCurrentConnection() {
-        boolean wasConnected = connected;
-        connected = false;
-        connectedCount = 0;
+    private boolean closeCurrentConnection() {
+        Socket oldSocket;
+        PrintWriter oldOut;
+        boolean wasConnected;
 
-        if (in != null) {
-            try {
-                in.close();
-            } catch (IOException e) {
-                // Ignore close errors
-            }
+        synchronized (this) {
+            wasConnected = connected;
+            connected = false;
+            connectedCount = 0;
+            oldSocket = socket;
+            oldOut = out;
+            socket = null;
+            out = null;
             in = null;
         }
-        if (out != null) {
-            out.close();
-            out = null;
-        }
-        if (socket != null && !socket.isClosed()) {
+
+        // Close the socket FIRST so a blocked in.readLine() immediately throws IOException
+        // and exits the listener thread. Calling in.close() before socket.close() can hang
+        // because BufferedReader.readLine() and close() share the same internal lock.
+        if (oldSocket != null && !oldSocket.isClosed()) {
             try {
-                socket.close();
+                oldSocket.close();
             } catch (IOException e) {
                 // Ignore close errors
             }
         }
-        socket = null;
+        if (oldOut != null) {
+            oldOut.close();
+        }
+        // Note: BufferedReader 'in' is closed by the listener thread's finally block
+        // once readLine() has unblocked and exited.
 
         return wasConnected;
     }

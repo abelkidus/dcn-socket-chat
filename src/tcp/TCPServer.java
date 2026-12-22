@@ -4,7 +4,10 @@ import java.awt.BorderLayout;
 import java.awt.FlowLayout;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.PrintWriter;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.ArrayList;
@@ -95,9 +98,10 @@ public class TCPServer extends JFrame {
                         Socket clientSocket = serverSocket.accept();
                         String ipAddress = clientSocket.getInetAddress().getHostAddress();
 
-                        ClientHandler handler = new ClientHandler(clientSocket, ipAddress, "Client-" + getNextClientNumber());
-                        addClient(handler);
-                        appendLog("New client connected from IP: " + ipAddress + " (stored as " + handler.getUsername() + ")");
+                        // Start a separate thread for each client so multiple clients can chat at once.
+                        ClientHandler handler = new ClientHandler(clientSocket, ipAddress);
+                        Thread clientThread = new Thread(handler);
+                        clientThread.start();
                     }
                 } catch (IOException e) {
                     if (!started || isRunning()) {
@@ -130,24 +134,49 @@ public class TCPServer extends JFrame {
             }
         }
         for (int i = 0; i < clients.size(); i++) {
-            clients.get(i).closeSocket();
+            clients.get(i).closeResources();
         }
     }
 
-    private synchronized int getNextClientNumber() {
-        return clients.size() + 1;
-    }
-
-    private synchronized void addClient(ClientHandler handler) {
+    private synchronized void registerClient(ClientHandler handler) {
         clients.add(handler);
         refreshClientsView();
+        appendLog(handler.getUsername() + " - " + handler.getIpAddress() + " joined the chat. (Connected: " + clients.size() + ")");
+        broadcast("[Server] " + handler.getUsername() + " joined the chat.");
+        broadcast("COUNT:" + clients.size());
+    }
+
+    private synchronized void removeClient(ClientHandler handler) {
+        boolean removed = clients.remove(handler);
+        if (removed) {
+            refreshClientsView();
+            appendLog(handler.getUsername() + " - " + handler.getIpAddress() + " disconnected. (Connected: " + clients.size() + ")");
+            broadcast("[Server] " + handler.getUsername() + " left the chat.");
+            broadcast("COUNT:" + clients.size());
+        }
+    }
+
+    private synchronized void broadcast(String message) {
+        for (int i = 0; i < clients.size(); i++) {
+            clients.get(i).sendMessage(message);
+        }
+    }
+
+    private synchronized void broadcastChatMessage(String sender, String text) {
+        // Enforce the rule: a client can only send messages when at least 2 clients are connected.
+        if (clients.size() < 2) {
+            return;
+        }
+        String formatted = sender + ": " + text;
+        appendLog(formatted);
+        broadcast(formatted);
     }
 
     private synchronized void refreshClientsView() {
         final StringBuilder listText = new StringBuilder();
         for (int i = 0; i < clients.size(); i++) {
             ClientHandler c = clients.get(i);
-            listText.append(c.getUsername()).append(" (").append(c.getIpAddress()).append(")\n");
+            listText.append(c.getUsername()).append(" - ").append(c.getIpAddress()).append("\n");
         }
         final int count = clients.size();
 
@@ -177,21 +206,18 @@ public class TCPServer extends JFrame {
         });
     }
 
-    // Placeholder inner class representing one connected TCP client.
-    // Message reading/broadcasting logic will be added in the next step.
-    private class ClientHandler {
+    // Handles communication with a single connected TCP client on its own thread.
+    private class ClientHandler implements Runnable {
         private Socket socket;
         private String ipAddress;
         private String username;
+        private BufferedReader in;
+        private PrintWriter out;
 
-        public ClientHandler(Socket socket, String ipAddress, String username) {
+        public ClientHandler(Socket socket, String ipAddress) {
             this.socket = socket;
             this.ipAddress = ipAddress;
-            this.username = username;
-        }
-
-        public Socket getSocket() {
-            return socket;
+            this.username = "Anonymous";
         }
 
         public String getIpAddress() {
@@ -202,13 +228,71 @@ public class TCPServer extends JFrame {
             return username;
         }
 
-        public void closeSocket() {
+        public void sendMessage(String message) {
+            if (out != null) {
+                out.println(message);
+            }
+        }
+
+        public void closeResources() {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException e) {
+                    // Ignore close errors during cleanup
+                }
+            }
+            if (out != null) {
+                out.close();
+            }
             if (socket != null && !socket.isClosed()) {
                 try {
                     socket.close();
                 } catch (IOException e) {
-                    // Ignore close errors during shutdown
+                    // Ignore close errors during cleanup
                 }
+            }
+        }
+
+        public void run() {
+            boolean registered = false;
+            try {
+                in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+                out = new PrintWriter(socket.getOutputStream(), true);
+
+                // First line sent by the client is its username.
+                String firstLine = in.readLine();
+                if (firstLine == null) {
+                    return;
+                }
+                firstLine = firstLine.trim();
+                if (firstLine.length() > 0) {
+                    username = firstLine;
+                } else {
+                    username = "Anonymous";
+                }
+
+                registerClient(this);
+                registered = true;
+
+                // Keep reading lines from this client until it disconnects.
+                String message;
+                while ((message = in.readLine()) != null) {
+                    if (message.trim().length() == 0) {
+                        continue;
+                    }
+                    broadcastChatMessage(username, message);
+                }
+            } catch (IOException e) {
+                // Client closed abruptly or connection dropped; log cleanly without crashing the server.
+                if (registered && isRunning()) {
+                    appendLog("Connection lost with " + username + " - " + ipAddress + ".");
+                }
+            } finally {
+                if (registered) {
+                    removeClient(this);
+                }
+                closeResources();
             }
         }
     }

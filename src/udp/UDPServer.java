@@ -135,15 +135,17 @@ public class UDPServer extends JFrame {
         String senderIP = senderAddress.getHostAddress();
 
         if (message.startsWith("JOIN:")) {
+            // JOIN:<name> registers this client's IP and port with the server.
             String username = message.substring(5).trim();
             if (username.length() == 0) {
                 username = "Anonymous";
             }
             handleJoin(senderAddress, senderPort, username);
         } else if (message.startsWith("LEAVE:")) {
+            // LEAVE:<name> unregisters this client and triggers a fresh COUNT:<n> broadcast.
             handleLeave(senderAddress, senderPort);
         } else if (message.startsWith("MSG:")) {
-            // Split with limit 3 so colons inside the chat text do not break parsing.
+            // MSG:<name>:<text> — split with limit 3 so colons inside the chat text do not break parsing.
             String[] parts = message.split(":", 3);
             if (parts.length < 3) {
                 appendLog("Ignored malformed MSG from " + senderIP + " (" + senderPort + ")");
@@ -195,6 +197,7 @@ public class UDPServer extends JFrame {
         String ip = address.getHostAddress();
         appendLog(username + " - " + ip + " (" + port + ") joined the chat. (Connected: " + clients.size() + ")");
         broadcast("[Server] " + username + " joined the chat.");
+        // COUNT:<n> tells all clients how many users are currently connected (unlocks Send at >= 2).
         broadcast("COUNT:" + clients.size());
     }
 

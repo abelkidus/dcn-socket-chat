@@ -12,6 +12,7 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.SocketException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import javax.swing.JButton;
 import javax.swing.JFrame;
@@ -192,6 +193,17 @@ public class UDPClient extends JFrame {
 
             appendChat("[System] Joined UDP server at " + host + ":" + port + " as " + enteredUsername + ".");
             startListenerThread(newSocket);
+        } catch (UnknownHostException e) {
+            setConnectionState(null, null, 0, "", false, 0);
+            if (newSocket != null && !newSocket.isClosed()) {
+                newSocket.close();
+            }
+            JOptionPane.showMessageDialog(
+                this,
+                "Could not find host: " + host,
+                "Unknown Host",
+                JOptionPane.ERROR_MESSAGE
+            );
         } catch (IOException e) {
             setConnectionState(null, null, 0, "", false, 0);
             if (newSocket != null && !newSocket.isClosed()) {
